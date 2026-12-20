@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CT DICOM Demo</title>
+  <style>
+    #history { margin-top:28px; border-top:1px solid #e3e8ef; padding-top:20px; }
+    .table-wrap { overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; text-align:left; }
+    th, td { padding:10px; border-bottom:1px solid #e3e8ef; }
+    :root { color-scheme: light; font-family: Inter, system-ui, sans-serif; }
+    body { margin:0; background:#f3f6fa; color:#172033; }
+    main { max-width:850px; margin:48px auto; padding:0 20px; }
+    .card { background:white; border:1px solid #dce3ed; border-radius:18px; padding:28px; box-shadow:0 8px 28px #1e365010; }
+    h1 { margin:0 0 8px; font-size:28px; }
+    p { line-height:1.55; color:#58657a; }
+    .drop { border:2px dashed #9aabc1; border-radius:14px; padding:25px; margin:22px 0; background:#f9fbfd; }
+    input { max-width:100%; }
+    button { border:0; border-radius:10px; padding:12px 18px; color:white; background:#1459a6; font-weight:650; cursor:pointer; }
+    button:disabled { opacity:.55; cursor:wait; }
+    #status { min-height:24px; margin-top:16px; }
+    #result { display:none; margin-top:24px; border-top:1px solid #e3e8ef; padding-top:20px; }
+    #heatmap { display:block; max-width:100%; max-height:520px; border-radius:10px; margin-top:14px; }
+    .badge { display:inline-block; background:#e8f1fc; color:#124d91; border-radius:999px; padding:6px 10px; font-weight:650; }
+    .notice { font-size:13px; border-left:3px solid #d49520; padding-left:12px; }
+  </style>
+</head>
+<body>
+<main>
+  <section class="card">
+    <h1>CT DICOM Demo</h1>
+    <p>Sube un corte DICOM 2D para obtener una predicción de demostración y una visualización Grad-CAM.</p>
+    <p class="notice">Demo educativa. No usar para diagnóstico ni decisiones clínicas. No subas información identificable.</p>
+    <form id="form">
+      <div class="drop"><input id="file" name="file" type="file" accept=".dcm,.dicom" required></div>
+      <button id="submit" type="submit">Analizar corte</button>
+    </form>
+    <div id="status" role="status"></div>
+    <section id="result">
+      <h2>Resultado</h2>
+      <p>Clase: <span class="badge" id="prediction"></span></p>
+      <p>Probabilidad de neumonía según el modelo: <strong id="probability"></strong></p>
+      <p>Grad-CAM</p>
+      <img id="heatmap" alt="Corte con mapa Grad-CAM superpuesto">
+
+
+    </section>
+      <section id="history">
+        <h2>Historial de análisis</h2>
+        <p>Análisis recientes guardados en esta computadora.</p>
+        <div id="history-status" role="status"></div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Fecha</th>
+                <th>Predicción</th>
+                <th>Prob. neumonía</th>
+                <th>Modelo</th>
+              </tr>
+            </thead>
+            <tbody id="history-body"></tbody>
+          </table>
+        </div>
+      </section>
+  </section>
+</main>
+<script>
+const form = document.querySelector('#form');
+const button = document.querySelector('#submit');
+const statusEl = document.querySelector('#status');
+
+const historyBody = document.querySelector('#history-body');
+const historyStatus = document.querySelector('#history-status');
+
+async function loadHistory() {
+  try {
+    const response = await fetch('/analyses?limit=20');
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error('No se pudo cargar el historial.');
+    }
+
+    historyBody.replaceChildren();
+
+    for (const item of data.analyses) {
+      const row = document.createElement('tr');
+      const values = [
+        item.id,
+        new Date(item.created_at).toLocaleString('es-PE'),
+        item.prediction,
+        `${(item.prob_pneumonia * 100).toFixed(2)} %`,
+        item.model_version,
+      ];
+
+      for (const value of values) {
+        const cell = document.createElement('td');
+        cell.textContent = String(value);
+        row.appendChild(cell);
+      }
+
+      historyBody.appendChild(row);
+    }
+
+    historyStatus.textContent =
+      data.analyses.length === 0
+        ? 'Todavía no hay análisis guardados.'
+        : '';
+  } catch (error) {
+    historyStatus.textContent = error.message;
+  }
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const file = document.querySelector('#file').files[0];
+  if (!file) return;
+  button.disabled = true;
+  statusEl.textContent = 'Procesando…';
+  
+  document.querySelector('#result').style.display = 'none';
+  const body = new FormData(); body.append('file', file);
+  try {
+    const response = await fetch('/predict', { method: 'POST', body });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'Falló el análisis.');
+    document.querySelector('#prediction').textContent = data.prediction;
+    document.querySelector('#probability').textContent = `${(data.prob_pneumonia * 100).toFixed(2)} %`;
+    document.querySelector('#heatmap').src = `data:image/png;base64,${data.gradcam_png_base64}`;
+    document.querySelector('#result').style.display = 'block';
+    statusEl.textContent = `Archivo procesado: ${data.filename}`;
+        await loadHistory();
+  } catch (error) {
+    statusEl.textContent = error.message;
+  } finally { button.disabled = false; }
+});
+loadHistory();
+</script>
+</body>
+</html>

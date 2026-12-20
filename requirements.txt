@@ -1,0 +1,3 @@
+-r requirements-web.txt
+torch
+torchvision

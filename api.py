@@ -1,0 +1,126 @@
+from __future__ import annotations
+import sqlite3
+from datetime import datetime, timezone
+import base64
+import io
+import threading
+from pathlib import Path
+import torch
+
+from fastapi.responses import FileResponse
+from PIL import Image
+from xai import explain, load_model, read_dicom
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+
+ROOT = Path(__file__).resolve().parent
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+app = FastAPI(title="CT DICOM Demo", version="0.1.0")
+model = load_model(str(ROOT / "model.pt"))
+inference_lock = threading.Lock()
+
+DATA_DIR = ROOT / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DATABASE_PATH = DATA_DIR / "analyses.db"
+
+MODEL_VERSION = "demo-v1"
+
+
+def init_database():
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS analyses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                prediction TEXT NOT NULL,
+                prob_pneumonia REAL NOT NULL,
+                model_version TEXT NOT NULL
+            )
+        """)
+
+
+def save_analysis(prediction: str, prob_pneumonia: float):
+    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    with sqlite3.connect(DATABASE_PATH, timeout=30) as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO analyses
+                (created_at, prediction, prob_pneumonia, model_version)
+            VALUES (?, ?, ?, ?)
+            """,
+            (created_at, prediction, prob_pneumonia, MODEL_VERSION),
+        )
+
+    return cursor.lastrowid, created_at
+
+
+init_database()
+
+
+@app.get("/", include_in_schema=False)
+def home():
+    return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model_loaded": True, "device": "cpu"}
+
+@app.get("/analyses")
+def list_analyses(limit: int = Query(default=20, ge=1, le=100)):
+    with sqlite3.connect(DATABASE_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            """
+            SELECT id, created_at, prediction, prob_pneumonia, model_version
+            FROM analyses
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    return {"analyses": [dict(row) for row in rows]}
+
+
+@app.post("/predict")
+async def predict_dicom(file: UploadFile = File(...)):
+    filename = (file.filename or "").lower()
+    if not filename.endswith((".dcm", ".dicom")):
+        raise HTTPException(status_code=400, detail="Sube un archivo DICOM individual (.dcm o .dicom).")
+
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="El archivo supera el límite de 25 MB.")
+    if not raw:
+        raise HTTPException(status_code=400, detail="El archivo está vacío.")
+
+    try:
+        image = read_dicom(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"No pude leer este DICOM: {exc}") from exc
+
+    try:
+        # El modelo es compartido; serializamos la inferencia para esta demo local.
+        with inference_lock, torch.inference_mode(False):
+            result, overlay = explain(model, image)
+        buffer = io.BytesIO()
+        Image.fromarray(overlay).save(buffer, format="PNG")
+        gradcam = base64.b64encode(buffer.getvalue()).decode("ascii")
+
+        analysis_id, created_at = save_analysis(
+            prediction=result["class"],
+            prob_pneumonia=result["prob_pneumonia"],
+        )
+
+        return {
+            "analysis_id": analysis_id,
+            "created_at": created_at,
+            "prediction": result["class"],
+            "prob_pneumonia": result["prob_pneumonia"],
+            "gradcam_png_base64": gradcam,
+            "filename": file.filename,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error durante la inferencia: {exc}") from exc

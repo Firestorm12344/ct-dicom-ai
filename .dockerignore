@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+.git/
+test_dicom.zip
+data/
+*.db
