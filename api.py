@@ -7,6 +7,10 @@ import threading
 from pathlib import Path
 import torch
 
+import csv
+
+from fastapi.responses import StreamingResponse
+
 import os
 import psycopg
 from psycopg.rows import dict_row
@@ -140,6 +144,50 @@ def list_analyses(limit: int = Query(default=20, ge=1, le=100)):
 
     return {"analyses": [dict(row) for row in rows]}
 
+@app.get("/analyses/export.csv")
+def export_analyses_csv():
+    query = """
+        SELECT id, created_at, prediction, prob_pneumonia, model_version
+        FROM analyses
+        ORDER BY id DESC
+    """
+
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL, row_factory=dict_row) as connection:
+            rows = connection.execute(query).fetchall()
+    else:
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(query).fetchall()
+
+    output = io.StringIO(newline="")
+    output.write("\ufeff")  # Helps Excel recognize UTF-8.
+    writer = csv.writer(output)
+
+    writer.writerow([
+        "ID",
+        "Created at",
+        "Prediction",
+        "Pneumonia probability",
+        "Model version",
+    ])
+
+    for row in rows:
+        writer.writerow([
+            row["id"],
+            row["created_at"],
+            row["prediction"],
+            row["prob_pneumonia"],
+            row["model_version"],
+        ])
+
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": "attachment; filename=analysis_history.csv"
+        },
+    )
 
 @app.post("/predict")
 async def predict_dicom(file: UploadFile = File(...)):
