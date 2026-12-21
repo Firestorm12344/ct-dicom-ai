@@ -96,7 +96,21 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_loaded": True, "device": "cpu"}
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("SELECT 1")
+        database_backend = "postgresql"
+    else:
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.execute("SELECT 1")
+        database_backend = "sqlite"
+
+    return {
+        "status": "ok",
+        "model_loaded": True,
+        "device": "cpu",
+        "database_backend": database_backend,
+    }
 
 @app.get("/analyses")
 def list_analyses(limit: int = Query(default=20, ge=1, le=100)):
