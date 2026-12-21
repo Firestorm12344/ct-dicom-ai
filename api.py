@@ -7,6 +7,10 @@ import threading
 from pathlib import Path
 import torch
 
+import os
+import psycopg
+from psycopg.rows import dict_row
+
 from fastapi.responses import FileResponse
 from PIL import Image
 from xai import explain, load_model, read_dicom
@@ -22,37 +26,64 @@ inference_lock = threading.Lock()
 DATA_DIR = ROOT / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_PATH = DATA_DIR / "analyses.db"
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 MODEL_VERSION = "demo-v1"
 
-
 def init_database():
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS analyses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                prediction TEXT NOT NULL,
-                prob_pneumonia REAL NOT NULL,
-                model_version TEXT NOT NULL
-            )
-        """)
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS analyses (
+                    id BIGSERIAL PRIMARY KEY,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    prediction TEXT NOT NULL,
+                    prob_pneumonia DOUBLE PRECISION NOT NULL,
+                    model_version TEXT NOT NULL
+                )
+            """)
+    else:
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS analyses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    prediction TEXT NOT NULL,
+                    prob_pneumonia REAL NOT NULL,
+                    model_version TEXT NOT NULL
+                )
+            """)
 
 
 def save_analysis(prediction: str, prob_pneumonia: float):
-    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now = datetime.now(timezone.utc)
+    created_at = now.isoformat(timespec="seconds")
 
-    with sqlite3.connect(DATABASE_PATH, timeout=30) as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO analyses
-                (created_at, prediction, prob_pneumonia, model_version)
-            VALUES (?, ?, ?, ?)
-            """,
-            (created_at, prediction, prob_pneumonia, MODEL_VERSION),
-        )
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL) as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO analyses
+                    (created_at, prediction, prob_pneumonia, model_version)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id
+                """,
+                (now, prediction, prob_pneumonia, MODEL_VERSION),
+            )
+            analysis_id = cursor.fetchone()[0]
+    else:
+        with sqlite3.connect(DATABASE_PATH, timeout=30) as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO analyses
+                    (created_at, prediction, prob_pneumonia, model_version)
+                VALUES (?, ?, ?, ?)
+                """,
+                (created_at, prediction, prob_pneumonia, MODEL_VERSION),
+            )
+            analysis_id = cursor.lastrowid
 
-    return cursor.lastrowid, created_at
+    return analysis_id, created_at
 
 
 init_database()
@@ -69,17 +100,29 @@ def health():
 
 @app.get("/analyses")
 def list_analyses(limit: int = Query(default=20, ge=1, le=100)):
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.row_factory = sqlite3.Row
-        rows = connection.execute(
-            """
-            SELECT id, created_at, prediction, prob_pneumonia, model_version
-            FROM analyses
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL, row_factory=dict_row) as connection:
+            rows = connection.execute(
+                """
+                SELECT id, created_at, prediction, prob_pneumonia, model_version
+                FROM analyses
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+    else:
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT id, created_at, prediction, prob_pneumonia, model_version
+                FROM analyses
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
 
     return {"analyses": [dict(row) for row in rows]}
 
